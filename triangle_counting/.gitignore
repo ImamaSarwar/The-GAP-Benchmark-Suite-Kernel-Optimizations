@@ -1,0 +1,7 @@
+bin/
+third_party/
+data/*.sg
+data/*.el
+!data/tc_small.el
+results/
+plots/
