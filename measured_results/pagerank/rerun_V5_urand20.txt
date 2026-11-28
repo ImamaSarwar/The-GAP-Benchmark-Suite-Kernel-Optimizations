@@ -1,0 +1,5 @@
+Re-measurement of one suspicious point (V5 Gauss-Seidel, edge-balanced, urand20), 10 trials each:
+  ./bin/pr -f data/urand20.sg --method gs --part edge --reorder 0 -t 4 -n 10  -> median kernel 1019.89 ms, iterations 4-5
+  ./bin/pr -f data/urand20.sg --method gs --part edge --reorder 0 -t 1 -n 10  -> median kernel 2465.41 ms, iterations 4
+Trial times rose steadily over consecutive trials (521 -> 1246 ms at 4 threads) with unchanged iteration
+counts, which points to thermal throttling. The report uses these re-measured values.

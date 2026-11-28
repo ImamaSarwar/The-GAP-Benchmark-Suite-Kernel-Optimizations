@@ -1,0 +1,6 @@
+bin/
+third_party/
+data/*.sg
+data/grid*.el
+results/
+plots/

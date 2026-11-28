@@ -1,0 +1,237 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[margin=2cm]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage{amsmath}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{caption}
+\usepackage{subcaption}
+\usepackage{enumitem}
+\usepackage{titlesec}
+\usepackage[hidelinks]{hyperref}
+\usepackage{url}
+\captionsetup{font=small,labelfont=bf,skip=3pt}
+\setlist{nosep,leftmargin=*}
+\titlespacing*{\section}{0pt}{8pt}{3pt}
+\titlespacing*{\subsection}{0pt}{6pt}{2pt}
+\setlength{\parskip}{3pt}
+\setlength{\parindent}{0pt}
+\setlength{\textfloatsep}{8pt}
+\setlength{\floatsep}{6pt}
+\renewcommand{\arraystretch}{1.05}
+\newcommand{\x}{$\times$}
+
+\begin{document}
+
+\begin{center}
+{\Large\bfseries Parallel PageRank, Connected Components and Triangle Counting\\[2pt]
+on the GAP Benchmark Suite: Iteration, Scheduling and Reordering Study}\\[6pt]
+CS-3006 Parallel and Distributed Computing --- Semester Project\\
+Group H2I $\cdot$ Section B $\cdot$ Paper No.\ 5\\
+Imama Sarwar (23i-3048) $\cdot$ Hareem Zia (23f-0842) $\cdot$ Hiyam Rehan (23i-0039)
+\end{center}
+
+\begin{abstract}\noindent
+We implement three of the six kernels of the GAP Benchmark Suite~\cite{gap} (PageRank, Connected Components and Triangle Counting) in C++17 with OpenMP, each with a serial baseline, parallel versions and one or more optimizations, and validate every run against independent checks and the paper's reference code. On a 4-vCPU machine, our best versions reach 5.0\x\ (PageRank, kron20), 3.3\x\ pure parallel speedup for CC, and 8.1\x\ for Triangle Counting including relabelling time. For the iterative kernels we compare Jacobi and Gauss-Seidel iteration counts in every configuration under a 1000-iteration cap: Jacobi's count is fixed regardless of threads, schedule or reordering, while Gauss-Seidel's depends strongly on processing order, and both fail to converge in configurations we identify (Gauss-Seidel PageRank at $d=0.999$; Jacobi CC on a high-diameter grid).
+\end{abstract}
+
+\section{Problem and Selected Paper}
+Graph-processing research has long been hard to compare: each study chose its own kernels, input graphs and timing rules, and performance depends strongly on graph structure (skewed social graphs, uniform random graphs, high-diameter road networks). The GAP Benchmark Suite (Beamer, Asanovi\'c and Patterson, UC Berkeley, arXiv:1508.03619 v4, 2017)~\cite{gap} fixes six kernels (BFS, SSSP, PageRank, Connected Components, Betweenness Centrality, Triangle Counting), five input graphs and precise run and timing rules, and provides an optimized OpenMP reference implementation (gapbs~\cite{gapbs}). Its central claim is that \emph{no single graph or kernel represents all graph workloads}.
+
+Our project implements three kernels, PageRank (PR), Connected Components (CC) and Triangle Counting (TC), and studies how scheduling, partitioning and vertex reordering affect them on skewed (Kron) and uniform (Urand) graphs. As required by the instructor, for the iterative kernels (PR, CC) we report how many iterations Jacobi and Gauss-Seidel need in every configuration, with a cap of 1000 iterations whose hits are recorded rather than dropped.
+
+\section{Methodology}
+\textbf{Graph representation.} All kernels share one loader (\texttt{graph.h}) that reads text edge lists or gapbs \texttt{.sg} files and builds a CSR with the counting method (count per row, prefix sum, place), removing self-loops and duplicates as gapbs does. PR stores in-edges (pull direction, so each vertex writes only its own value); CC and TC use the undirected graph.
+
+\textbf{PageRank.} $PR_{t+1}(v) = \frac{1-d}{n} + d\sum_{u\to v} PR_t(u)/\mathrm{outdeg}(u)$ with $d=0.85$, stopping when the residual $\sum_v |PR_{t+1}(v)-PR_t(v)|<10^{-4}$ (GAP tolerance). Contributions $PR(u)/\mathrm{outdeg}(u)$ are precomputed once per iteration so the edge loop is a single add.
+
+\textbf{Connected Components.} Label propagation: every vertex starts with its own id and repeatedly takes the minimum label among itself and its neighbours until a sweep changes nothing; each component then carries its smallest id. The number of sweeps grows with the graph diameter. (The GAP reference uses Shiloach-Vishkin/Afforest; we chose label propagation deliberately because it poses the same Jacobi vs Gauss-Seidel question as PR.)
+
+\textbf{Triangle Counting.} The GAP ``ordered count'': each triangle is accepted only as $u>v>w$; for every $u$ and every neighbour $v<u$, the common neighbours $w<v$ are found by merging the two sorted lists, with early exit. No triangle is counted twice and no atomics are needed.
+
+\textbf{Jacobi vs Gauss-Seidel.} A Jacobi sweep reads only the previous sweep's values (two arrays, swapped by pointer), so its result and iteration count cannot depend on threads or order. Gauss-Seidel updates one array in place, so later vertices see values updated earlier in the same sweep; in parallel, whether a read sees a new or old value depends on timing. Both use the same residual, so counts are comparable. Every run stops at \texttt{max\_iter} $=1000$; a run that reaches it is recorded as \emph{not converged} together with its residual (PR) or remaining changes (CC).
+
+\section{Baseline and Parallel Implementation}
+Each version adds one change, so every speedup is attributable to a single idea (Table~\ref{tab:versions}). The serial V0 of each kernel is the baseline for all speedups.
+
+\begin{table}[h]
+\centering\small
+\caption{Version ladders. All options (method, schedule, reordering, threads) can be combined freely.}
+\label{tab:versions}
+\begin{tabularx}{\textwidth}{@{}lXXX@{}}
+\toprule
+ & \textbf{PageRank} & \textbf{Connected Components} & \textbf{Triangle Counting}\\
+\midrule
+V0 & serial Jacobi & serial Jacobi & serial ordered count\\
+V1 & \texttt{omp for schedule(static)}, reduction for residual & OpenMP Jacobi (two arrays) & \texttt{schedule(static)}, \texttt{reduction(+)}\\
+V2 & \texttt{schedule(dynamic,1024)} (guided also run) & Gauss-Seidel, in place & \texttt{schedule(dynamic,64)} (guided, edge-balanced also run)\\
+V3 & edge-balanced partitioning & Jacobi + pointer jumping & V2 + degree relabelling\\
+V4 & V3 + degree reordering & Gauss-Seidel + pointer jumping & ---\\
+V5 & Gauss-Seidel (in place) & --- & ---\\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\textbf{Key design choices.}
+\begin{itemize}
+\item \emph{Edge-balanced partitioning.} Thread $t$ gets a contiguous vertex range holding an equal share of (in-edges $+$ vertices), found by binary search on \texttt{in\_ptr[v]}$+v$. Counting vertices as well as edges matters for Kron, which has 402,927 zero-degree vertices at scale 20.
+\item \emph{Degree reordering.} Vertices are relabelled by descending degree. In PR this packs the most-read scores into a cache-friendly block; in TC the hubs get the smallest ids, so they have almost no smaller neighbours and their huge lists are rarely scanned. Reordering and mapping results back are timed and reported (\texttt{total\_ms}); for TC the GAP rules require this time to be included, so TC speedups use total time. TC also implements the reference code's rule for when to relabel (average degree $\ge10$ and sample mean$/1.3>$ sample median).
+\item \emph{Race freedom.} In Gauss-Seidel PR/CC and pointer jumping, values written by one thread are read by others; these accesses use relaxed \texttt{\#pragma omp atomic read/write}, so the program has no data race (on x86 they compile to plain loads and stores). CC labels only decrease, so a stale read can only delay progress.
+\item \emph{Pointer jumping} (CC): \texttt{label[v] = label[label[v]]} after each sweep shortcuts long label chains; it is safe because a label is always a vertex of the same component with an equal or smaller label.
+\end{itemize}
+
+\section{Correctness Validation}
+Every measured run is checked automatically; Table~\ref{tab:correct} summarizes the evidence. The checks are independent of the code they test: the PR verifier is the paper's own (one extra serial iteration), the CC check is a plain BFS, the TC check is a different algorithm (the ``forward'' algorithm with a bitmap) run on the un-relabelled graph, and the TC count is also compared with the gapbs reference program. Capped runs \emph{fail} their checks, which shows the checks detect unfinished results.
+
+\begin{table}[h]
+\centering\small
+\caption{Correctness evidence.}
+\label{tab:correct}
+\begin{tabularx}{\textwidth}{@{}lXX@{}}
+\toprule
+Kernel & Check & Result\\
+\midrule
+PR & Hand-checked 6-vertex graph G6, all versions \x\ 1/2/4 threads & ranks match to $2\times10^{-6}$, sum to 1\\
+ & GAP verifier after every run; L1 distance and top-10 vs serial V0 & 1,200/1,200 pass; V1--V4 L1 $<5\times10^{-7}$, V5 $\le2.4\times10^{-4}$; top-10 10/10\\
+ & Surprising Gauss-Seidel iteration counts re-computed in Python & identical counts\\
+CC & 11-vertex graph with 5 known components, 98 configurations & 98/98 exact\\
+ & BFS verifier on every run; same partition as serial & 838/838 converged runs correct; 42/42 capped runs flagged; 720/720 match serial\\
+TC & K5 + G6 + 4-cycle = 12 triangles, 38 configurations & 38/38 exact\\
+ & gapbs reference \texttt{tc}; forward algorithm on every run & kron18 82,728,113 and urand18 5,406: \textbf{identical}; 260/260 agree\\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\section{Experimental Setup}
+Machine: Intel Core i7-1360P host, Ubuntu in a VMware virtual machine with 4 vCPUs, 7.7\,GiB RAM, 18\,MB shared L3; GCC with \texttt{-O3 -march=native -fopenmp}, threads pinned (\texttt{OMP\_PROC\_BIND=close}). Graphs were generated with the official gapbs generator (degree 16, undirected): kron18/urand18 (262,144 vertices, 7.6--8.4M arcs) and kron20/urand20 (1,048,576 vertices, 31.4--33.6M arcs); at scale 20 the PR score arrays (about 24\,MB) exceed the L3 cache while a 126\,MB edge list streams through it. For CC we added a 1000\x1000 grid (diameter 1998) with natural row-major ids and with shuffled ids. Thread counts are 1, 2, 4 (the VM's maximum). We report medians of 5--10 trials (3 on grids); only the kernel is timed (graph loading excluded, as GAP specifies).
+
+\section{Results}
+\subsection{PageRank}
+Table~\ref{tab:pr} and Figure~\ref{fig:pr} show the version ladder at scale 20. Edge-balanced partitioning with degree reordering (V4) is fastest on Kron at 5.0\x; part of this exceeds the core count because reordering alone makes even one thread 1.75\x\ faster (better cache use), so V4's parallel speedup over its own single-thread time is 2.9\x. Reordering does nothing on Urand, as the proposal predicted. Its cost (2.47\,s) is repaid only after about 52 iterations (47\,ms saved per iteration), while one PR run needs 8, so it pays only when the graph is reused. Reordering combined with a static schedule is the worst choice on Kron (1,254\,ms vs 512\,ms): all hubs land in thread 0's block.
+
+\begin{table}[h]
+\centering\small
+\caption{PageRank, 4 threads, scale 20: median kernel time (ms) and speedup vs serial V0.}
+\label{tab:pr}
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+Version & kron20 & speedup & urand20 & speedup\\
+\midrule
+V0 serial & 2,582 & 1.0\x & 2,936 & 1.0\x\\
+V1 static & 965 & 2.7\x & 963 & 3.0\x\\
+V2 dynamic / guided & 886 / 737 & 2.9\x\ / 3.5\x & 1,084 / 769 & 2.7\x\ / 3.8\x\\
+V3 edge-balanced & 891 & 2.9\x & 924 & 3.2\x\\
+V4 edge + reordering (kernel) & \textbf{512} & \textbf{5.0\x} & 1,008 & 2.9\x\\
+V4 including reordering cost & 2,984 & 0.9\x & 3,212 & 0.9\x\\
+V5 Gauss-Seidel (edge, natural order) & 1,121 & 2.3\x & 1,020$^\ast$ & 2.9\x\\
+\bottomrule
+\end{tabular}\\[1pt]
+{\footnotesize $^\ast$Re-measured with 10 trials; the main run's 453\,ms came from trials taken before thermal throttling.}
+\end{table}
+
+\begin{table}[h]
+\centering\small
+\caption{Iterations to converge (median over trials, range over 1/2/4 threads and all schedules). Jacobi's count was identical in every configuration and trial (600 runs).}
+\label{tab:priter}
+\begin{tabular}{@{}lccc@{}}
+\toprule
+Graph & Jacobi & Gauss-Seidel, natural order & Gauss-Seidel, degree-reordered\\
+\midrule
+kron18 / kron20 & 8 / 8 & 5--8 / 7--9 & 20--25 / 19--24\\
+urand18 / urand20 & 6 / 6 & 4--4.5 / 4 & 12--19 / 11--19\\
+\bottomrule
+\end{tabular}\\[2pt]
+{\footnotesize Stress test, $d=0.999$, tol $10^{-8}$ (kron18 / urand18): Jacobi 56 / 15 iterations; Gauss-Seidel \textbf{1000, not converged}\\(residual $3.0\times10^{-7}$ / $7.3\times10^{-8}$; with reordering $4.5\times10^{-5}$ / $1.0\times10^{-6}$). At $d=0.99$: Gauss-Seidel 460 / 311.}
+\end{table}
+
+\begin{figure}[h]
+\centering
+\begin{subfigure}{0.48\textwidth}\includegraphics[width=\linewidth]{fig/speedup_kron20.png}\caption{Speedup vs threads, kron20}\end{subfigure}\hfill
+\begin{subfigure}{0.5\textwidth}\includegraphics[width=\linewidth]{fig/iterations_kron20.png}\caption{Iterations vs threads, kron20}\end{subfigure}
+\caption{PageRank. (a) V4 reaches 5.0\x. (b) Jacobi is flat at 8 iterations in every configuration; Gauss-Seidel varies with threads and schedule and needs 19--24 iterations after degree reordering.}
+\label{fig:pr}
+\end{figure}
+
+Table~\ref{tab:priter} answers the iteration question. Gauss-Seidel saves 1--2 iterations in natural order, but its count varies between runs in parallel, and on the degree-reordered graph it needs 3--5\x\ more iterations than in natural order. A Gauss-Seidel sweep also costs 1.3--1.7\x\ a Jacobi sweep (atomic accesses, in-place writes), so on these graphs Jacobi has equal or better time to solution. Under high damping only Gauss-Seidel hits the cap.
+
+\subsection{Connected Components}
+On Kron and Urand all variants converge in 3--7 sweeps (Jacobi: always 7 on kron18 and 6 on urand18). The grid shows the cap (Table~\ref{tab:cc}, Figure~\ref{fig:cc}): a Jacobi sweep moves a label exactly one hop, so crossing a diameter of 1998 needs about 2000 sweeps and \emph{every} Jacobi configuration (42 runs) stops at 1000 with 370,029 of 1,000,000 vertices still wrong on the shuffled grid. Gauss-Seidel and pointer jumping let a label travel many hops per sweep; together they converge in about 184 sweeps and 3.2\,s. On the naturally numbered grid the sweep order follows the grid, so all methods except Jacobi finish in 2--5 sweeps, but a dynamic schedule breaks that order (Gauss-Seidel: 25 sweeps at 4 threads). Pure parallel speedup (Jacobi, same sweeps as V0) is 3.3\x\ on kron18; Gauss-Seidel with pointer jumping reaches 5.7\x\ vs serial because it also needs fewer sweeps. Unlike PR's Gauss-Seidel, degree reordering \emph{reduces} CC sweeps on Kron (4 $\to$ 2--3): the winning label then starts at the central hub.
+
+\begin{table}[h]
+\centering\small
+\caption{CC sweeps to converge at 1 / 2 / 4 threads (static schedule). ``cap'' = 1000 sweeps without converging.}
+\label{tab:cc}
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+Graph & Jacobi & Jacobi + jump & Gauss-Seidel & Gauss-Seidel + jump\\
+\midrule
+kron18 & 7 / 7 / 7 & 4 / 4 / 4 & 4 / 4 / 4 & 4 / 4 / 4\\
+urand18 & 6 / 6 / 6 & 5 / 5 / 5 & 3 / 3 / 3 & 3 / 3 / 3\\
+grid, natural ids & cap & 2 / 3 / 4 & 2 / 3 / 5 & 2 / 2 / 3\\
+grid, shuffled ids & cap & 711 & 471 / 467 / 468 & 184 / 188 / 207\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[h]
+\centering
+\begin{subfigure}{0.47\textwidth}\includegraphics[width=\linewidth]{fig/cc_iterations_gridshuf1000.png}\caption{Sweeps vs threads, shuffled grid}\end{subfigure}\hfill
+\begin{subfigure}{0.47\textwidth}\includegraphics[width=\linewidth]{fig/cc_time_gridshuf1000.png}\caption{Time at 4 threads (hatched: hit the cap)}\end{subfigure}
+\caption{Connected Components on the 1000\x1000 grid with shuffled ids.}
+\label{fig:cc}
+\end{figure}
+
+\subsection{Triangle Counting}
+TC is not iterative, so the iteration study does not apply. Table~\ref{tab:tc} and Figure~\ref{fig:tc} show that scheduling dominates. Because a triangle is counted from its highest-id vertex, work per vertex grows with its id; if it grows like $(u/n)^2$, the last quarter of ids holds about 58\% of the work, capping a static split at about 1.7\x\ --- exactly what we measured on both graphs. Edge-balanced partitioning, which worked for PR, fails here (1.6\x) because TC work does not follow edge counts. Dynamic scheduling reaches 3.9--5.2\x. Degree relabelling halves Kron's work (serial 16.8\,s $\to$ 7.2\,s), giving 8.1\x\ with its cost included, but is a net loss on Urand (no hubs); the GAP rule chose correctly on both graphs.
+
+\begin{table}[h]
+\centering\small
+\caption{Triangle Counting, 4 threads: median total time (s, relabelling included) and speedup vs serial V0.}
+\label{tab:tc}
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+Version & kron18 & speedup & urand18 & speedup\\
+\midrule
+V0 serial & 16.76 & 1.0\x & 2.55 & 1.0\x\\
+V1 static / edge-balanced & 9.89 / 10.18 & 1.7\x\ / 1.6\x & 1.52 / 1.59 & 1.7\x\ / 1.6\x\\
+V2 dynamic / guided & 4.26 / 3.87 & 3.9\x\ / 4.3\x & 0.50 / 0.54 & 5.2\x\ / 4.7\x\\
+V3 dynamic + relabelling & \textbf{2.08} (1.76 + 0.34) & \textbf{8.1\x} & 0.83 (0.53 + 0.30) & 3.1\x\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[h]
+\centering
+\begin{subfigure}{0.44\textwidth}\includegraphics[width=\linewidth]{fig/tc_speedup_kron18.png}\caption{Speedup vs threads, kron18}\end{subfigure}\hfill
+\begin{subfigure}{0.52\textwidth}\includegraphics[width=\linewidth]{fig/tc_relabel_effect.png}\caption{Relabelling on/off, 4 threads}\end{subfigure}
+\caption{Triangle Counting: dynamic scheduling plus relabelling gives 8.1\x\ on Kron; relabelling only pays on the skewed graph.}
+\label{fig:tc}
+\end{figure}
+
+\section{Discussion}
+\textbf{Gauss-Seidel depends on order; Jacobi does not.} Across both iterative kernels, Jacobi's iteration count was a property of the graph alone. Gauss-Seidel's ranged from the best (CC natural grid, 2 sweeps) to the worst (PR after reordering, 3--5\x\ more iterations; CC grid with a dynamic schedule) depending on vertex numbering, schedule and thread count. Two explanations are our hypotheses rather than proofs: hub-first ordering feeds hubs stale values in PR, and Jacobi's resistance to high damping comes from preserving each component's total score from a uniform start, which keeps its error away from the slowest-decaying mode.
+
+\textbf{The right load balancing depends on the kernel.} Edge-balanced partitioning was the best static choice for PR (work $\propto$ edges) and among the worst for TC (work $\propto$ ordered intersections); dynamic scheduling was robust everywhere. After any reordering, a static schedule is a poor choice because heavy vertices become contiguous.
+
+\textbf{Reordering is a trade-off, as the paper argues.} It helps skewed graphs (PR 1.75\x\ on one thread, TC 2.3\x\ less work, CC fewer sweeps), does nothing for uniform ones, and its cost must be amortized: for one PR run it does not pay, for TC it does on Kron. The GAP relabelling rule captured this correctly.
+
+\textbf{Limits of scaling.} PR and CC do one cheap operation per irregular memory access and are memory-bound, which explains 2.7--3.3\x\ on 4 cores. Shuffling the grid's ids made one CC sweep 3.2\x\ slower (14 vs 44.6\,ms) with identical work, purely from cache misses.
+
+\textbf{Limitations.} Measurements come from a 4-vCPU VM, so we could not test 8--16 threads, and run-to-run spread was 20--35\% (medians of 5--10 trials; differences under about 15\% should not be over-interpreted; a few speedups slightly above 4\x\ are best read as $\approx$4\x). We used synthetic graphs up to scale 20, while the paper uses far larger real graphs.
+
+\section{Conclusion}
+We implemented, parallelized and validated PageRank, Connected Components and Triangle Counting from the GAP Benchmark Suite, with every result checked by independent verifiers and, for TC, matched exactly against the paper's reference code. Our best versions reach 5.0\x\ (PR), 3.3\x\ pure parallel speedup for CC (3.2\,s for a graph whose Jacobi version never converges), and 8.1\x\ (TC) on 4 vCPUs. The iteration study shows that Jacobi gives reproducible, configuration-independent iteration counts, while Gauss-Seidel's advantage depends on vertex order and schedule and can turn into non-convergence. Consistent with the paper's thesis, the best optimization differed by kernel and by graph: no single choice was right everywhere.
+
+\begin{thebibliography}{9}
+\bibitem{gap} S. Beamer, K. Asanovi\'c, D. Patterson. \emph{The GAP Benchmark Suite}. arXiv:1508.03619 (v4), UC Berkeley, 2017.
+\bibitem{gapbs} S. Beamer. \emph{GAP Benchmark Suite reference implementation (gapbs)}. \url{https://github.com/sbeamer/gapbs}.
+\bibitem{snap} J. Leskovec, A. Krevl. \emph{SNAP Datasets: Stanford Large Network Dataset Collection}. \url{https://snap.stanford.edu/data}.
+\end{thebibliography}
+
+\appendix
+\section{Reproducibility}
+All code, scripts, test graphs and raw measurements are in the submitted ZIP. The script \path{code/scripts/run_everything.sh} regenerates every graph, table and plot; per-kernel scripts (\texttt{run\_pr.sh}, \texttt{run\_cc.sh}, \texttt{run\_tc.sh}) and the full per-configuration tables (\path{measured_results/*/*_table.md}) are described in \texttt{README.md}.
+\end{document}
